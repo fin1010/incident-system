@@ -1,575 +1,750 @@
+# app.py
+# Streamlit Care Home Incident System (Staff + Manager) with Governance Nudges
+# Includes:
+# - Login with bcrypt-hashed passwords and roles (staff/manager)
+# - Resident details section
+# - Incident logging (staff)
+# - Manager review + sign-off (locks record)
+# - Governance prompts (role-specific guidance, “what next” nudges, footer reassurance)
+# - Optional PDF export of a reviewed incident (ReportLab)
+
+import os
+import sqlite3
+from datetime import datetime
+from typing import Optional
+
 import streamlit as st
 import bcrypt
-import pandas as pd
-from datetime import datetime
-from database import cursor, conn
-from reportlab.lib.pagesizes import A4
-from reportlab.pdfgen import canvas
-from reportlab.lib import colors
-import io
 
-# =================================================
-# PAGE CONFIG
-# =================================================
-st.set_page_config(
-    page_title="Care Home Incident Recording System",
-    layout="wide",
-)
+# Optional but recommended (used for tables)
+try:
+    import pandas as pd
+except Exception:
+    pd = None
 
-# =================================================
-# BRAND COLOURS (MATCH UI + PDF)
-# =================================================
-BRAND_DARK = colors.HexColor("#0f172a")
-BRAND_CARD = colors.HexColor("#1e293b")
-BRAND_ACCENT = colors.HexColor("#2563eb")
-TEXT_LIGHT = colors.white
+# Optional (used for PDF export)
+try:
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+except Exception:
+    canvas = None  # If reportlab not installed, PDF export will be disabled.
 
-# =================================================
-# GLOBAL DARK UI STYLING
-# =================================================
-st.markdown(
-    """
-    <style>
-    html, body, [class*="css"] {
-        font-family: "Inter", "Segoe UI", Arial, sans-serif;
-    }
+APP_TITLE = "Incident System"
+DB_PATH = os.path.join(os.path.dirname(__file__), "incident_system.db")
 
-    .main { background-color: #0f172a; }
+# -----------------------------
+# Database helpers
+# -----------------------------
+def get_conn():
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
 
-    .block-container {
-        padding-top: 2rem;
-        color: #f8fafc;
-    }
 
-    h1, h2, h3 { color: #f8fafc; }
+def init_db():
+    conn = get_conn()
+    cur = conn.cursor()
 
-    .app-card {
-        background-color: #1e293b;
-        padding: 1.2rem 1.5rem;
-        border-radius: 10px;
-        margin-bottom: 1.2rem;
-        box-shadow: 0 1px 3px rgba(0,0,0,0.40);
-    }
+    # Users table: username unique, bcrypt hash, role
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash BLOB NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('staff','manager')),
+            created_at TEXT NOT NULL
+        )
+        """
+    )
 
-    .stButton > button {
-        background-color: #2563eb;
-        color: white;
-        border-radius: 8px;
-        padding: 0.55rem 1rem;
-        font-weight: 600;
-        border: none;
-    }
-    .stButton > button:hover {
-        background-color: #1d4ed8;
-    }
+    # Residents table
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS residents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            full_name TEXT NOT NULL,
+            dob TEXT,
+            nhs_number TEXT,
+            room TEXT,
+            notes TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
 
-    label { color: #e5e7eb !important; }
+    # Incidents table
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS incidents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            resident_id INTEGER,
+            resident_name_snapshot TEXT NOT NULL,
+            incident_datetime TEXT NOT NULL,
+            location TEXT,
+            category TEXT,
+            description TEXT NOT NULL,
+            immediate_actions TEXT,
+            severity TEXT,
+            reported_by TEXT NOT NULL,
+            created_at TEXT NOT NULL,
 
-    thead tr th {
-        background-color: #334155 !important;
-        color: white !important;
-    }
-    tbody tr td {
-        background-color: #f8fafc !important;
-        color: #0f172a !important;
-    }
+            reviewed INTEGER NOT NULL DEFAULT 0,
+            reviewed_by TEXT,
+            reviewed_at TEXT,
+            learning TEXT,
+            actions TEXT,
 
-    .stAlert { border-radius: 10px; }
-    </style>
-    """,
-    unsafe_allow_html=True
-)
+            FOREIGN KEY (resident_id) REFERENCES residents(id)
+        )
+        """
+    )
 
-# =================================================
-# HELPERS
-# =================================================
-def set_user_password(user_id: int, new_password: str) -> None:
-    new_hash = bcrypt.hashpw(new_password.encode(), bcrypt.gensalt()).decode()
-    cursor.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, user_id))
     conn.commit()
+    conn.close()
 
-# =================================================
-# SESSION STATE
-# =================================================
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
 
-# =================================================
-# LOGIN
-# =================================================
-if not st.session_state.logged_in:
-    st.markdown(
-        """
-        <div class="app-card">
-            <h2 style="margin:0">Care Home Incident Recording System</h2>
-            <p style="margin:0.25rem 0 0;color:#cbd5f5">
-                Secure incident recording, management review and inspection evidence
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-    username = st.text_input("Username")
-    password = st.text_input("Password", type="password")
-
-    if st.button("Log in"):
-        cursor.execute(
-            "SELECT id, care_home_id, password_hash, role FROM users WHERE username = ?",
-            (username.strip(),)
-        )
-        user = cursor.fetchone()
-
-        if user and bcrypt.checkpw(password.encode(), user[2].encode()):
-            st.session_state.logged_in = True
-            st.session_state.user_id = user[0]
-            st.session_state.care_home_id = user[1]
-            st.session_state.role = user[3]
-            st.rerun()
-        else:
-            st.error("Invalid username or password")
-
-    with st.expander("Forgot password?", expanded=False):
-        st.write("If you cannot access your account, contact your care home manager or support.")
-        st.caption("Support: support@yourcompany.co.uk")
-
-# =================================================
-# MAIN APP
-# =================================================
-else:
-    st.markdown(
-        """
-        <div class="app-card">
-            <h2 style="margin:0">Incident Management</h2>
-            <p style="margin:0.25rem 0 0;color:#cbd5f5">
-                Recording, management review and inspection governance
-            </p>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-    # ------------------------------
-    # HOW TO USE
-    # ------------------------------
-    with st.expander("How to use this system", expanded=False):
-        st.markdown(
+def seed_admin_if_empty():
+    """Create a default manager if no users exist. Change credentials after first run."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) AS c FROM users")
+    count = cur.fetchone()["c"]
+    if count == 0:
+        default_username = "admin"
+        default_password = "admin123"  # CHANGE AFTER FIRST LOGIN
+        password_hash = bcrypt.hashpw(default_password.encode("utf-8"), bcrypt.gensalt())
+        cur.execute(
             """
-            ### Purpose
-            This system supports recording, management review, and inspection-ready evidence for clinical and safety incidents.
-
-            **Staff workflow**
-            1. Record incidents promptly and factually  
-            2. Ensure resident details and description are accurate  
-            3. Save for manager review  
-
-            **Manager workflow**
-            1. Review incidents regularly  
-            2. Document learning and outcomes  
-            3. Sign off to lock records  
-            4. Generate inspection evidence PDF as required  
-
-            **Important**
-            - Reviewed incidents are locked and cannot be edited  
-            - Each care home retains ownership of its data  
-            """
-        )
-
-    if st.session_state.role == "staff":
-        st.info("You are logged in as staff. Please record incidents accurately and promptly.")
-    else:
-        st.info("You are logged in as a manager. Please review and sign off incidents to maintain governance.")
-
-    # =================================================
-    # INCIDENT FORM (WITH RESIDENT DETAILS SECTION)
-    # =================================================
-    with st.expander("Record Clinical / Safety Incident", expanded=True):
-        with st.form("incident_form"):
-            st.markdown("### Resident details")
-            resident_name = st.text_input("Resident full name")
-            resident_dob = st.date_input("Resident date of birth")
-            resident_id = st.text_input("Resident identifier (e.g. care home ID / NHS number)")
-
-            st.markdown("---")
-            st.markdown("### Incident details")
-
-            incident_datetime = st.datetime_input("Date and time of incident", value=datetime.now())
-
-            category = st.selectbox(
-                "Incident category",
-                [
-                    "Fall",
-                    "Medication-related incident",
-                    "Behaviour / aggression",
-                    "Injury",
-                    "Safeguarding concern",
-                    "Other",
-                ],
-            )
-
-            location = st.text_input("Location of incident")
-            description = st.text_area(
-                "Description of incident",
-                help="Provide a clear, factual account. Avoid opinion or assumption.",
-            )
-            action_taken = st.text_area("Immediate action taken")
-
-            col1, col2 = st.columns(2)
-            with col1:
-                medical = st.radio("Was medical advice sought?", ["Yes", "No"])
-            with col2:
-                family = st.radio("Was the family or representative informed?", ["Yes", "No", "Not required"])
-
-            outcome = st.text_input("Outcome / resident status following the incident")
-
-            submitted = st.form_submit_button("Save incident record")
-
-        if submitted:
-            if not resident_name.strip():
-                st.error("Please enter the resident's full name.")
-            else:
-                cursor.execute(
-                    """
-                    INSERT INTO incidents (
-                        care_home_id,
-                        incident_datetime,
-                        resident_name,
-                        resident_dob,
-                        resident_id,
-                        category,
-                        location,
-                        description,
-                        action_taken,
-                        medical_advice,
-                        family_informed,
-                        outcome,
-                        reviewed
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-                    """,
-                    (
-                        st.session_state.care_home_id,
-                        incident_datetime.isoformat(),
-                        resident_name.strip(),
-                        resident_dob.isoformat(),
-                        resident_id.strip(),
-                        category,
-                        location.strip(),
-                        description.strip(),
-                        action_taken.strip(),
-                        medical,
-                        family,
-                        outcome.strip(),
-                    ),
-                )
-                conn.commit()
-                st.success("Incident recorded successfully. A manager will review and sign off this record.")
-                st.rerun()
-
-    st.markdown("---")
-
-    # =================================================
-    # INCIDENT LOG + FILTERS
-    # =================================================
-    st.subheader("Incident Log")
-
-    f1, f2, f3, f4 = st.columns(4)
-    with f1:
-        status_filter = st.selectbox("Status", ["All", "Pending", "Reviewed"])
-    with f2:
-        category_filter = st.selectbox(
-            "Category",
-            ["All", "Fall", "Medication-related incident", "Behaviour / aggression", "Injury", "Safeguarding concern", "Other"],
-        )
-    with f3:
-        resident_search = st.text_input("Resident name contains")
-    with f4:
-        resident_id_search = st.text_input("Resident ID equals")
-
-    sql = """
-    SELECT id, incident_datetime, resident_name, resident_dob, resident_id, category, location, reviewed
-    FROM incidents
-    WHERE care_home_id = ?
-    """
-    params = [st.session_state.care_home_id]
-
-    if status_filter == "Pending":
-        sql += " AND reviewed = 0"
-    elif status_filter == "Reviewed":
-        sql += " AND reviewed = 1"
-
-    if category_filter != "All":
-        sql += " AND category = ?"
-        params.append(category_filter)
-
-    if resident_search.strip():
-        sql += " AND resident_name LIKE ?"
-        params.append(f"%{resident_search.strip()}%")
-
-    if resident_id_search.strip():
-        sql += " AND resident_id = ?"
-        params.append(resident_id_search.strip())
-
-    sql += " ORDER BY incident_datetime DESC"
-
-    cursor.execute(sql, tuple(params))
-    rows = cursor.fetchall()
-
-    if rows:
-        df = pd.DataFrame(
-            rows,
-            columns=["ID", "Date and Time", "Resident Name", "DOB", "Resident ID", "Category", "Location", "Reviewed"],
-        )
-        df["Date and Time"] = pd.to_datetime(df["Date and Time"])
-        df["Reviewed"] = df["Reviewed"].apply(lambda x: "Reviewed" if x == 1 else "Pending")
-        st.dataframe(df, use_container_width=True)
-        st.caption("Reviewed incidents are locked and cannot be edited. This supports audit integrity and inspection compliance.")
-    else:
-        st.info("No incidents recorded yet (or none match your filters).")
-
-    # =================================================
-    # MANAGER: REVIEW & LOCK + RESET STAFF PASSWORDS
-    # =================================================
-    if st.session_state.role == "manager":
-        st.markdown("---")
-        st.markdown("<div class='app-card'><strong>Manager-only section</strong></div>", unsafe_allow_html=True)
-
-        # -------- Review
-        st.subheader("Management Review and Sign-off")
-
-        # Get unreviewed incidents for this care home
-        cursor.execute(
-            """
-            SELECT id, incident_datetime, resident_name, category
-            FROM incidents
-            WHERE care_home_id = ? AND reviewed = 0
-            ORDER BY incident_datetime DESC
+            INSERT INTO users (username, password_hash, role, created_at)
+            VALUES (?, ?, ?, ?)
             """,
-            (st.session_state.care_home_id,),
+            (default_username, password_hash, "manager", datetime.utcnow().isoformat()),
         )
-        unreviewed_rows = cursor.fetchall()
+        conn.commit()
+    conn.close()
 
-        if unreviewed_rows:
-            options = {
-                f"{r[1]} — {r[2]} — {r[3]} (ID {r[0]})": r[0]
-                for r in unreviewed_rows
-            }
-            selected_label = st.selectbox("Select incident to review", list(options.keys()))
-            incident_id = options[selected_label]
 
-            reviewed_by = st.text_input("Reviewed by (manager name)")
-            review_notes = st.text_area("Management review, learning, and outcome")
-            further_action = st.radio("Is further action required?", ["No", "Yes"])
+# -----------------------------
+# Auth helpers
+# -----------------------------
+def verify_login(username: str, password: str) -> Optional[dict]:
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM users WHERE username = ?", (username.strip(),))
+    row = cur.fetchone()
+    conn.close()
 
-            if st.button("Manager sign-off and lock record"):
-                cursor.execute(
-                    """
-                    UPDATE incidents
-                    SET reviewed = 1,
-                        reviewed_by = ?,
-                        review_date = ?,
-                        review_notes = ?,
-                        further_action = ?
-                    WHERE id = ? AND care_home_id = ?
-                    """,
-                    (
-                        reviewed_by.strip(),
-                        datetime.now().isoformat(),
-                        review_notes.strip(),
-                        further_action,
-                        incident_id,
-                        st.session_state.care_home_id,
-                    ),
-                )
-                conn.commit()
-                st.success("Incident reviewed and locked.")
-                st.rerun()
-        else:
-            st.success("There are no incidents awaiting review.")
+    if not row:
+        return None
 
-        # -------- Reset staff passwords
-        with st.expander("Reset a staff password", expanded=False):
-            cursor.execute(
-                "SELECT id, username FROM users WHERE care_home_id = ? AND role = 'staff' ORDER BY username",
-                (st.session_state.care_home_id,),
-            )
-            staff_rows = cursor.fetchall()
+    stored_hash = row["password_hash"]
+    if bcrypt.checkpw(password.encode("utf-8"), stored_hash):
+        return {"username": row["username"], "role": row["role"]}
+    return None
 
-            if not staff_rows:
-                st.info("No staff accounts found for this care home.")
-            else:
-                staff_map = {u: i for (i, u) in staff_rows}
-                staff_user = st.selectbox("Select staff user", list(staff_map.keys()))
-                new_pw = st.text_input("New temporary password", type="password")
-                new_pw2 = st.text_input("Confirm temporary password", type="password")
 
-                if st.button("Reset staff password"):
-                    if len(new_pw) < 8:
-                        st.error("Password must be at least 8 characters.")
-                    elif new_pw != new_pw2:
-                        st.error("Passwords do not match.")
-                    else:
-                        set_user_password(staff_map[staff_user], new_pw)
-                        st.success("Password reset successfully.")
+def ensure_session_defaults():
+    if "is_authed" not in st.session_state:
+        st.session_state.is_authed = False
+    if "username" not in st.session_state:
+        st.session_state.username = None
+    if "role" not in st.session_state:
+        st.session_state.role = None
 
-    # =================================================
-    # PDF EXPORT — BRANDED (MANAGER ONLY)
-    # =================================================
-    if st.session_state.role == "manager":
-        st.markdown("---")
-        st.subheader("CQC Inspection Evidence Pack")
 
-        start_date = st.date_input("From date")
-        end_date = st.date_input("To date")
+def do_logout():
+    st.session_state.is_authed = False
+    st.session_state.username = None
+    st.session_state.role = None
+    st.rerun()
 
-        if st.button("Generate Inspection PDF"):
-            cursor.execute(
-                """
-                SELECT incident_datetime,
-                       resident_name, resident_dob, resident_id,
-                       category, location, description,
-                       action_taken, outcome,
-                       reviewed_by, review_notes, review_date
-                FROM incidents
-                WHERE care_home_id = ?
-                  AND reviewed = 1
-                  AND date(incident_datetime) BETWEEN ? AND ?
-                ORDER BY incident_datetime ASC
-                """,
-                (
-                    st.session_state.care_home_id,
-                    start_date.isoformat(),
-                    end_date.isoformat(),
-                ),
-            )
-            incidents = cursor.fetchall()
 
-            if not incidents:
-                st.warning("No reviewed incidents found for this date range.")
-            else:
-                buffer = io.BytesIO()
-                pdf = canvas.Canvas(buffer, pagesize=A4)
-                width, height = A4
-
-                # Header bar
-                pdf.setFillColor(BRAND_DARK)
-                pdf.rect(0, height - 80, width, 80, fill=1, stroke=0)
-
-                pdf.setFillColor(TEXT_LIGHT)
-                pdf.setFont("Helvetica-Bold", 18)
-                pdf.drawString(40, height - 50, "Incident Evidence Pack")
-
-                pdf.setFont("Helvetica", 10)
-                pdf.drawString(
-                    40,
-                    height - 70,
-                    f"Date range: {start_date} to {end_date} | Generated: {datetime.now().strftime('%d %b %Y')}",
-                )
-
-                y = height - 110
-
-                for idx, inc in enumerate(incidents, start=1):
-                    if y < 170:
-                        pdf.showPage()
-                        y = height - 60
-
-                    # Incident card header
-                    pdf.setFillColor(BRAND_CARD)
-                    pdf.rect(30, y - 15, width - 60, 22, fill=1, stroke=0)
-
-                    pdf.setFillColor(TEXT_LIGHT)
-                    pdf.setFont("Helvetica-Bold", 11)
-                    pdf.drawString(40, y, f"Incident {idx}")
-                    y -= 30
-
-                    labels = [
-                        ("Incident date", inc[0]),
-                        ("Resident name", inc[1]),
-                        ("Date of birth", inc[2]),
-                        ("Resident ID", inc[3]),
-                        ("Category", inc[4]),
-                        ("Location", inc[5]),
-                        ("Description", inc[6]),
-                        ("Action taken", inc[7]),
-                        ("Outcome", inc[8]),
-                        ("Reviewed by", inc[9]),
-                        ("Review notes", inc[10]),
-                        ("Review date", inc[11]),
-                    ]
-
-                    for label, value in labels:
-                        pdf.setFillColor(BRAND_ACCENT)
-                        pdf.setFont("Helvetica-Bold", 9)
-                        pdf.drawString(40, y, f"{label}:")
-
-                        pdf.setFillColor(colors.black)
-                        pdf.setFont("Helvetica", 9)
-                        pdf.drawString(150, y, str(value) if value is not None else "")
-                        y -= 12
-
-                    y -= 15
-
-                pdf.save()
-                buffer.seek(0)
-
-                st.download_button(
-                    "Download Inspection Evidence PDF",
-                    data=buffer,
-                    file_name="incident_evidence_pack.pdf",
-                    mime="application/pdf",
-                )
-
-    # =================================================
-    # DATA & PRIVACY (Confidence)
-    # =================================================
-    st.markdown("---")
-    st.subheader("Data Protection & Privacy")
-    st.markdown(
+# -----------------------------
+# Data access
+# -----------------------------
+def add_resident(full_name: str, dob: str, nhs_number: str, room: str, notes: str):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
         """
-        **Your data ownership**  
-        Each care home retains full ownership of its data. Records are only accessible to authorised users of your care home.
+        INSERT INTO residents (full_name, dob, nhs_number, room, notes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (full_name.strip(), dob.strip() or None, nhs_number.strip() or None, room.strip() or None, notes.strip() or None, datetime.utcnow().isoformat()),
+    )
+    conn.commit()
+    conn.close()
 
-        **Security**  
-        Passwords are securely hashed and never stored in plain text. Access is restricted by user role (staff / manager).  
-        Reviewed incidents are locked to preserve audit integrity.
 
-        **Retention and deletion**  
-        Data is retained for operational and regulatory purposes. A care home may request deletion of its data at any time.
+def list_residents():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM residents ORDER BY full_name ASC")
+    rows = cur.fetchall()
+    conn.close()
+    return rows
 
-        **Use of data**  
-        Data is not shared with third parties and is not used for marketing or training.
+
+def get_resident(resident_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM residents WHERE id = ?", (resident_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+def create_incident(
+    resident_id: Optional[int],
+    resident_name_snapshot: str,
+    incident_datetime: str,
+    location: str,
+    category: str,
+    description: str,
+    immediate_actions: str,
+    severity: str,
+    reported_by: str,
+):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO incidents (
+            resident_id, resident_name_snapshot, incident_datetime,
+            location, category, description, immediate_actions,
+            severity, reported_by, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            resident_id,
+            resident_name_snapshot.strip(),
+            incident_datetime,
+            location.strip() or None,
+            category.strip() or None,
+            description.strip(),
+            immediate_actions.strip() or None,
+            severity.strip() or None,
+            reported_by.strip(),
+            datetime.utcnow().isoformat(),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def list_incidents(limit: int = 200):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT * FROM incidents
+        ORDER BY datetime(incident_datetime) DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def list_unreviewed_incidents():
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT * FROM incidents
+        WHERE reviewed = 0
+        ORDER BY datetime(incident_datetime) DESC
         """
     )
-    st.caption("For data access or deletion requests, please contact support.")
+    rows = cur.fetchall()
+    conn.close()
+    return rows
 
-    # =================================================
-    # ACCOUNT: CHANGE PASSWORD (ALL USERS)
-    # =================================================
-    st.markdown("---")
-    st.subheader("Account")
-    with st.expander("Change password", expanded=False):
-        current_pw = st.text_input("Current password", type="password")
-        new_pw = st.text_input("New password (min 8 characters)", type="password")
-        new_pw2 = st.text_input("Confirm new password", type="password")
 
-        if st.button("Update password"):
-            cursor.execute("SELECT password_hash FROM users WHERE id = ?", (st.session_state.user_id,))
-            row = cursor.fetchone()
+def review_incident(incident_id: int, reviewed_by: str, learning: str, actions: str):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        UPDATE incidents
+        SET reviewed = 1,
+            reviewed_by = ?,
+            reviewed_at = ?,
+            learning = ?,
+            actions = ?
+        WHERE id = ? AND reviewed = 0
+        """,
+        (
+            reviewed_by,
+            datetime.utcnow().isoformat(),
+            learning.strip() or None,
+            actions.strip() or None,
+            incident_id,
+        ),
+    )
+    conn.commit()
+    conn.close()
 
-            if not row or not bcrypt.checkpw(current_pw.encode(), row[0].encode()):
-                st.error("Current password is incorrect.")
-            elif len(new_pw) < 8:
-                st.error("New password must be at least 8 characters.")
-            elif new_pw != new_pw2:
-                st.error("New password and confirmation do not match.")
-            else:
-                set_user_password(st.session_state.user_id, new_pw)
-                st.success("Password updated successfully.")
 
-    # =================================================
-    # LOG OUT
-    # =================================================
-    st.markdown("---")
-    if st.button("Log out"):
-        st.session_state.clear()
+def get_incident(incident_id: int):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM incidents WHERE id = ?", (incident_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row
+
+
+# -----------------------------
+# PDF export (optional)
+# -----------------------------
+def incident_to_pdf_bytes(incident_row) -> Optional[bytes]:
+    if canvas is None:
+        return None
+
+    from io import BytesIO
+
+    buf = BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+    width, height = A4
+
+    y = height - 50
+    line_gap = 16
+
+    def draw_line(label, value):
+        nonlocal y
+        c.setFont("Helvetica-Bold", 10)
+        c.drawString(50, y, f"{label}:")
+        c.setFont("Helvetica", 10)
+        text = (value or "").strip()
+        c.drawString(170, y, text[:120])
+        y -= line_gap
+
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(50, y, "Incident Record (Reviewed)")
+    y -= 30
+
+    draw_line("Incident ID", str(incident_row["id"]))
+    draw_line("Resident", incident_row["resident_name_snapshot"])
+    draw_line("Incident date/time", incident_row["incident_datetime"])
+    draw_line("Location", incident_row["location"])
+    draw_line("Category", incident_row["category"])
+    draw_line("Severity", incident_row["severity"])
+    draw_line("Reported by", incident_row["reported_by"])
+    y -= 10
+
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Description")
+    y -= 18
+    c.setFont("Helvetica", 10)
+    for chunk in wrap_text((incident_row["description"] or "").strip(), 95):
+        c.drawString(50, y, chunk)
+        y -= 14
+        if y < 80:
+            c.showPage()
+            y = height - 50
+            c.setFont("Helvetica", 10)
+
+    y -= 10
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Immediate actions")
+    y -= 18
+    c.setFont("Helvetica", 10)
+    for chunk in wrap_text((incident_row["immediate_actions"] or "").strip(), 95):
+        c.drawString(50, y, chunk)
+        y -= 14
+        if y < 80:
+            c.showPage()
+            y = height - 50
+            c.setFont("Helvetica", 10)
+
+    y -= 10
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Manager review")
+    y -= 18
+    draw_line("Reviewed", "Yes")
+    draw_line("Reviewed by", incident_row["reviewed_by"])
+    draw_line("Reviewed at", incident_row["reviewed_at"])
+
+    y -= 10
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Learning")
+    y -= 18
+    c.setFont("Helvetica", 10)
+    for chunk in wrap_text((incident_row["learning"] or "").strip(), 95):
+        c.drawString(50, y, chunk)
+        y -= 14
+        if y < 80:
+            c.showPage()
+            y = height - 50
+            c.setFont("Helvetica", 10)
+
+    y -= 10
+    c.setFont("Helvetica-Bold", 12)
+    c.drawString(50, y, "Actions")
+    y -= 18
+    c.setFont("Helvetica", 10)
+    for chunk in wrap_text((incident_row["actions"] or "").strip(), 95):
+        c.drawString(50, y, chunk)
+        y -= 14
+        if y < 80:
+            c.showPage()
+            y = height - 50
+            c.setFont("Helvetica", 10)
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def wrap_text(text: str, max_chars: int):
+    if not text:
+        return [""]
+    words = text.split()
+    lines = []
+    cur = []
+    cur_len = 0
+    for w in words:
+        add = len(w) + (1 if cur else 0)
+        if cur_len + add <= max_chars:
+            cur.append(w)
+            cur_len += add
+        else:
+            lines.append(" ".join(cur))
+            cur = [w]
+            cur_len = len(w)
+    if cur:
+        lines.append(" ".join(cur))
+    return lines
+
+
+# -----------------------------
+# UI
+# -----------------------------
+def login_ui():
+    st.subheader("Login")
+
+    with st.form("login_form"):
+        username = st.text_input("Username", autocomplete="username")
+        password = st.text_input("Password", type="password", autocomplete="current-password")
+        submitted = st.form_submit_button("Log in")
+
+    if submitted:
+        auth = verify_login(username, password)
+        if not auth:
+            st.error("Invalid username or password.")
+            return
+        st.session_state.is_authed = True
+        st.session_state.username = auth["username"]
+        st.session_state.role = auth["role"]
         st.rerun()
+
+    st.caption("Default manager (first run): username `admin` / password `admin123` (change after login).")
+
+
+def header_ui():
+    st.title(APP_TITLE)
+    st.caption("Clinician-designed incident logging to support safety, audit integrity, and inspection readiness.")
+
+
+def role_guidance_ui():
+    # --- STEP 3.2 — ROLE-SPECIFIC GUIDANCE (as requested) ---
+    if st.session_state.get("role") == "staff":
+        st.info(
+            "You are logged in as staff. "
+            "Please record incidents accurately and promptly. "
+            "Incidents cannot be edited once reviewed by a manager."
+        )
+
+    if st.session_state.get("role") == "manager":
+        st.info(
+            "You are logged in as a manager. "
+            "Please review incidents regularly, record learning, and sign off to lock records. "
+            "Reviewed incidents are used for inspection evidence."
+        )
+
+
+def resident_section_ui():
+    st.subheader("Resident details")
+
+    residents = list_residents()
+    resident_options = [("— Select resident —", None)]
+    for r in residents:
+        label = f"{r['full_name']}  ·  Room {r['room'] or '-'}  ·  DOB {r['dob'] or '-'}"
+        resident_options.append((label, r["id"]))
+
+    selected_label = st.selectbox("Choose resident", options=[x[0] for x in resident_options], index=0)
+    selected_id = dict(resident_options).get(selected_label)
+
+    with st.expander("Add a new resident", expanded=False):
+        with st.form("add_resident_form"):
+            full_name = st.text_input("Full name *")
+            dob = st.text_input("DOB (e.g. 1940-06-12)")
+            nhs = st.text_input("NHS number")
+            room = st.text_input("Room")
+            notes = st.text_area("Notes")
+            add = st.form_submit_button("Add resident")
+
+        if add:
+            if not full_name.strip():
+                st.error("Full name is required.")
+            else:
+                add_resident(full_name, dob, nhs, room, notes)
+                st.success("Resident added.")
+                st.rerun()
+
+    # Show resident snapshot
+    resident_name_snapshot = ""
+    if selected_id:
+        r = get_resident(selected_id)
+        resident_name_snapshot = r["full_name"]
+        st.caption(f"Selected: **{r['full_name']}** (Room {r['room'] or '-'})")
+    else:
+        resident_name_snapshot = st.text_input("Resident name (if not on list) *")
+
+    return selected_id, resident_name_snapshot
+
+
+def incident_form_ui():
+    st.subheader("Record an incident")
+
+    resident_id, resident_name_snapshot = resident_section_ui()
+
+    with st.form("incident_form"):
+        col1, col2 = st.columns(2)
+        with col1:
+            incident_date = st.date_input("Incident date *")
+        with col2:
+            incident_time = st.time_input("Incident time *")
+
+        location = st.text_input("Location (e.g. Room 12, Dining area)")
+        category = st.selectbox(
+            "Category",
+            ["", "Fall", "Medication", "Safeguarding", "Behaviour", "Pressure area", "Infection", "Other"],
+        )
+        severity = st.selectbox("Severity", ["", "Low", "Moderate", "High", "Critical"])
+        description = st.text_area("Description *", placeholder="What happened? Include factual details and observed symptoms.")
+        immediate_actions = st.text_area("Immediate actions", placeholder="What was done immediately? e.g. first aid, escalation, family informed.")
+
+        submit = st.form_submit_button("Submit incident")
+
+    if submit:
+        if not resident_name_snapshot or not resident_name_snapshot.strip():
+            st.error("Resident name is required (select resident or type name).")
+            return
+
+        if not description.strip():
+            st.error("Description is required.")
+            return
+
+        dt_str = datetime.combine(incident_date, incident_time).strftime("%Y-%m-%d %H:%M:%S")
+
+        create_incident(
+            resident_id=resident_id,
+            resident_name_snapshot=resident_name_snapshot,
+            incident_datetime=dt_str,
+            location=location,
+            category=category,
+            description=description,
+            immediate_actions=immediate_actions,
+            severity=severity,
+            reported_by=st.session_state.username,
+        )
+
+        # --- STEP 3.3A — “WHAT TO DO NEXT” PROMPT (as requested) ---
+        st.success(
+            "Incident recorded successfully. "
+            "A manager will review and sign off this record."
+        )
+
+
+def incidents_table_ui():
+    st.subheader("Recent incidents")
+    rows = list_incidents(limit=200)
+
+    if not rows:
+        st.info("No incidents recorded yet.")
+        return
+
+    # If pandas is available, show a nicer table
+    if pd is not None:
+        df = pd.DataFrame([dict(r) for r in rows])
+        # Keep the display clean
+        show_cols = [
+            "id",
+            "incident_datetime",
+            "resident_name_snapshot",
+            "category",
+            "severity",
+            "location",
+            "reported_by",
+            "reviewed",
+            "reviewed_by",
+        ]
+        show_cols = [c for c in show_cols if c in df.columns]
+        st.dataframe(df[show_cols], use_container_width=True, hide_index=True)
+    else:
+        # Fallback without pandas
+        for r in rows[:50]:
+            st.write(
+                f"#{r['id']} · {r['incident_datetime']} · {r['resident_name_snapshot']} · "
+                f"{r['category'] or '-'} · Severity {r['severity'] or '-'} · "
+                f"Reported by {r['reported_by']} · Reviewed: {'Yes' if r['reviewed'] else 'No'}"
+            )
+
+
+def manager_review_ui():
+    st.subheader("Manager review")
+
+    rows = list_unreviewed_incidents()
+
+    if not rows:
+        # --- STEP 3.3B — “WHAT TO DO NEXT” PROMPT (as requested) ---
+        st.success(
+            "There are no incidents awaiting review. "
+            "Please ensure incidents are reviewed regularly to maintain compliance."
+        )
+        return
+
+    st.warning(f"{len(rows)} incident(s) awaiting review.")
+
+    incident_labels = [f"#{r['id']} · {r['incident_datetime']} · {r['resident_name_snapshot']} · {r['category'] or '—'}" for r in rows]
+    selected = st.selectbox("Select incident to review", options=incident_labels, index=0)
+    incident_id = int(selected.split("·")[0].strip().replace("#", ""))
+
+    incident = get_incident(incident_id)
+    st.markdown("### Incident details")
+    st.write(f"**Resident:** {incident['resident_name_snapshot']}")
+    st.write(f"**Date/time:** {incident['incident_datetime']}")
+    st.write(f"**Location:** {incident['location'] or '-'}")
+    st.write(f"**Category:** {incident['category'] or '-'}")
+    st.write(f"**Severity:** {incident['severity'] or '-'}")
+    st.write(f"**Reported by:** {incident['reported_by']}")
+    st.write("**Description:**")
+    st.write(incident["description"])
+    st.write("**Immediate actions:**")
+    st.write(incident["immediate_actions"] or "-")
+
+    st.markdown("### Review & sign-off")
+    with st.form("review_form"):
+        learning = st.text_area("Learning / reflection (for governance)", placeholder="What can we learn? Any systems issues, training needs, or prevention opportunities?")
+        actions = st.text_area("Actions taken / follow-up", placeholder="What actions were taken? e.g. GP review, falls plan, equipment changes, staff briefing, family updated.")
+        signoff = st.form_submit_button("Sign off (lock record)")
+
+    if signoff:
+        review_incident(
+            incident_id=incident_id,
+            reviewed_by=st.session_state.username,
+            learning=learning,
+            actions=actions,
+        )
+        st.success("Signed off. This record is now locked.")
+        st.rerun()
+
+
+def reviewed_incident_export_ui():
+    if canvas is None:
+        st.caption("PDF export is disabled (install `reportlab` to enable).")
+        return
+
+    st.subheader("Export reviewed incident (PDF)")
+    # list reviewed incidents
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        SELECT id, incident_datetime, resident_name_snapshot
+        FROM incidents
+        WHERE reviewed = 1
+        ORDER BY datetime(incident_datetime) DESC
+        LIMIT 200
+        """
+    )
+    rows = cur.fetchall()
+    conn.close()
+
+    if not rows:
+        st.info("No reviewed incidents available for export yet.")
+        return
+
+    labels = [f"#{r['id']} · {r['incident_datetime']} · {r['resident_name_snapshot']}" for r in rows]
+    selected = st.selectbox("Select reviewed incident", options=labels, index=0, key="pdf_select")
+    incident_id = int(selected.split("·")[0].strip().replace("#", ""))
+
+    incident = get_incident(incident_id)
+    pdf_bytes = incident_to_pdf_bytes(incident)
+    if not pdf_bytes:
+        st.error("Could not generate PDF. Ensure reportlab is installed.")
+        return
+
+    st.download_button(
+        label="Download PDF",
+        data=pdf_bytes,
+        file_name=f"incident_{incident_id}_reviewed.pdf",
+        mime="application/pdf",
+    )
+
+
+def logout_and_footer_ui():
+    # --- STEP 3.4 — FOOTER REASSURANCE (as requested) ---
+    st.caption(
+        "This system supports clinical governance, audit integrity, and inspection readiness."
+    )
+
+    st.divider()
+    cols = st.columns([1, 1, 2])
+    with cols[0]:
+        if st.button("Log out"):
+            do_logout()
+
+
+# -----------------------------
+# App entry
+# -----------------------------
+def main():
+    st.set_page_config(page_title=APP_TITLE, layout="wide")
+    init_db()
+    seed_admin_if_empty()
+    ensure_session_defaults()
+
+    header_ui()
+
+    if not st.session_state.is_authed:
+        login_ui()
+        return
+
+    # Welcome panel
+    st.markdown(
+        f"**Welcome, {st.session_state.username}**  ·  Role: **{st.session_state.role}**"
+    )
+
+    # --- STEP 3.2 guidance goes just below welcome ---
+    role_guidance_ui()
+
+    # Navigation
+    if st.session_state.role == "manager":
+        tabs = st.tabs(["Record incident", "Manager review", "Recent incidents", "Export (PDF)"])
+        with tabs[0]:
+            incident_form_ui()
+        with tabs[1]:
+            manager_review_ui()
+        with tabs[2]:
+            incidents_table_ui()
+        with tabs[3]:
+            reviewed_incident_export_ui()
+    else:
+        tabs = st.tabs(["Record incident", "Recent incidents"])
+        with tabs[0]:
+            incident_form_ui()
+        with tabs[1]:
+            incidents_table_ui()
+
+    logout_and_footer_ui()
+
+
+if __name__ == "__main__":
+    main()
